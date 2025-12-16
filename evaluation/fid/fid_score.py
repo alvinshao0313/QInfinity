@@ -32,8 +32,16 @@ See the License for the specific language governing permissions and
 limitations under the License.
 """
 import os
+import json
 import pathlib
 from argparse import ArgumentDefaultsHelpFormatter, ArgumentParser
+import os
+import sys
+# Ensure repo root is on sys.path so we can import the local `infinity` package
+# `infer4eval.py` lives in evaluation/gen_eval, so go two levels up to the repo root
+repo_root = os.path.abspath(os.path.join(os.path.dirname(__file__), '..', '..'))
+if repo_root not in sys.path:
+    sys.path.insert(0, repo_root)
 
 import numpy as np
 import torch
@@ -49,7 +57,7 @@ except ImportError:
     def tqdm(x):
         return x
 
-# from pytorch_fid.inception import InceptionV3
+from pytorch_fid.inception import InceptionV3
 
 parser = ArgumentParser(formatter_class=ArgumentDefaultsHelpFormatter)
 parser.add_argument('--batch-size', type=int, default=50,
@@ -61,10 +69,10 @@ parser.add_argument('--num-workers', type=int,
                           'Defaults to `min(8, num_cpus)`'))
 parser.add_argument('--device', type=str, default=None,
                     help='Device to use. Like cuda, cuda:0 or cpu')
-# parser.add_argument('--dims', type=int, default=2048,
-#                     choices=list(InceptionV3.BLOCK_INDEX_BY_DIM),
-                    # help=('Dimensionality of Inception features to use. '
-                        #   'By default, uses pool3 features'))
+parser.add_argument('--dims', type=int, default=2048,
+                    choices=list(InceptionV3.BLOCK_INDEX_BY_DIM),
+                    help=('Dimensionality of Inception features to use. '
+                          'By default, uses pool3 features'))
 parser.add_argument('--save-stats', action='store_true',
                     help=('Generate an npz archive from a directory of samples. '
                           'The first path is used as input and the second as output.'))
@@ -330,6 +338,11 @@ def main():
                                           args.max_samples,
                                           num_workers)
     print('FID: ', fid_value)
+
+    result_path = os.path.join(os.path.dirname(args.path[0].rstrip(os.sep)), 'results.json')
+    with open(result_path, 'w') as f:
+        json.dump({'FID': fid_value}, f, indent=4)
+    print(f'Saved FID result to {result_path}')
 
 
 if __name__ == '__main__':

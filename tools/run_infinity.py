@@ -1,6 +1,8 @@
 import os
 os.environ["TOKENIZERS_PARALLELISM"] = "false"
 import os.path as osp
+import sys
+sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), '..')))
 from typing import List
 import math
 import time
@@ -13,12 +15,12 @@ import re
 import cv2
 import numpy as np
 import torch
-torch._dynamo.config.cache_size_limit=64
+torch._dynamo.config.cache_size_limit = 64
 import pandas as pd
-from transformers import AutoTokenizer, T5EncoderModel, T5TokenizerFast
+from transformers import AutoTokenizer, T5TokenizerFast
+from transformers.models.t5.modeling_t5 import T5EncoderModel
 from PIL import Image, ImageEnhance
 import torch.nn.functional as F
-from torch.cuda.amp import autocast
 
 from infinity.models.infinity import Infinity
 from infinity.models.basic import *
@@ -35,20 +37,22 @@ def extract_key_val(text):
         key_val[match[0]] = match[1].lstrip()
     return key_val
 
+
 def encode_prompt(text_tokenizer, text_encoder, prompt, enable_positive_prompt=False):
     if enable_positive_prompt:
         print(f'before positive_prompt aug: {prompt}')
         prompt = aug_with_positive_prompt(prompt)
         print(f'after positive_prompt aug: {prompt}')
-    print(f'prompt={prompt}')
+    # print(f'prompt={prompt}')
     captions = [prompt]
-    tokens = text_tokenizer(text=captions, max_length=512, padding='max_length', truncation=True, return_tensors='pt')  # todo: put this into dataset
+    tokens = text_tokenizer(text=captions, max_length=512, padding='max_length',
+                            truncation=True, return_tensors='pt')  # todo: put this into dataset
     input_ids = tokens.input_ids.cuda(non_blocking=True)
     mask = tokens.attention_mask.cuda(non_blocking=True)
     text_features = text_encoder(input_ids=input_ids, attention_mask=mask)['last_hidden_state'].float()
     lens: List[int] = mask.sum(dim=-1).tolist()
     cu_seqlens_k = F.pad(mask.sum(dim=-1).to(dtype=torch.int32).cumsum_(0), (1, 0))
-    Ltext = max(lens)    
+    Ltext = max(lens)
     kv_compact = []
     for len_i, feat_i in zip(lens, text_features.unbind(0)):
         kv_compact.append(feat_i[:len_i])
@@ -56,13 +60,15 @@ def encode_prompt(text_tokenizer, text_encoder, prompt, enable_positive_prompt=F
     text_cond_tuple = (kv_compact, lens, cu_seqlens_k, Ltext)
     return text_cond_tuple
 
+
 def aug_with_positive_prompt(prompt):
-    for key in ['man', 'woman', 'men', 'women', 'boy', 'girl', 'child', 'person', 'human', 'adult', 'teenager', 'employee', 
+    for key in ['man', 'woman', 'men', 'women', 'boy', 'girl', 'child', 'person', 'human', 'adult', 'teenager', 'employee',
                 'employer', 'worker', 'mother', 'father', 'sister', 'brother', 'grandmother', 'grandfather', 'son', 'daughter']:
         if key in prompt:
             prompt = prompt + '. very smooth faces, good looking faces, face to the camera, perfect facial features'
             break
     return prompt
+
 
 def enhance_image(image):
     for t in range(1):
@@ -74,12 +80,13 @@ def enhance_image(image):
         color_image = color_enhancer.enhance(1.05)  # 增强饱和度
     return color_image
 
+
 def gen_one_img(
-    infinity_test, 
-    vae, 
+    infinity_test,
+    vae,
     text_tokenizer,
     text_encoder,
-    prompt, 
+    prompt,
     cfg_list=[],
     tau_list=[],
     negative_prompt='',
@@ -106,10 +113,10 @@ def gen_one_img(
     text_cond_tuple = encode_prompt(text_tokenizer, text_encoder, prompt, enable_positive_prompt)
     if negative_prompt:
         negative_label_B_or_BLT = encode_prompt(text_tokenizer, text_encoder, negative_prompt)
-    else:
+    else:  # in this way
         negative_label_B_or_BLT = None
-    print(f'cfg: {cfg_list}, tau: {tau_list}')
-    with torch.cuda.amp.autocast(enabled=True, dtype=torch.bfloat16, cache_enabled=True):
+    # print(f'cfg: {cfg_list}, tau: {tau_list}')
+    with torch.amp.autocast("cuda", enabled=True, dtype=torch.bfloat16, cache_enabled=True):
         stt = time.time()
         _, _, img_list = infinity_test.autoregressive_infer_cfg(
             vae=vae,
@@ -124,15 +131,17 @@ def gen_one_img(
             gt_leak=gt_leak, gt_ls_Bl=gt_ls_Bl, inference_mode=True,
             sampling_per_bits=sampling_per_bits,
         )
-    print(f"cost: {time.time() - sstt}, infinity cost={time.time() - stt}")
+    # print(f"cost: {time.time() - sstt}, infinity cost={time.time() - stt}")
     img = img_list[0]
     return img
+
 
 def get_prompt_id(prompt):
     md5 = hashlib.md5()
     md5.update(prompt.encode('utf-8'))
     prompt_id = md5.hexdigest()
     return prompt_id
+
 
 def save_slim_model(infinity_model_path, save_file=None, device='cpu', key='gpt_fsdp'):
     print('[Save slim model]')
@@ -146,7 +155,8 @@ def save_slim_model(infinity_model_path, save_file=None, device='cpu', key='gpt_
     print('[Save slim model] done')
     return save_file
 
-def load_tokenizer(t5_path =''):
+
+def load_tokenizer(t5_path=''):
     print(f'[Loading tokenizer and text encoder]')
     text_tokenizer: T5TokenizerFast = AutoTokenizer.from_pretrained(t5_path, revision=None, legacy=True)
     text_tokenizer.model_max_length = 512
@@ -156,17 +166,18 @@ def load_tokenizer(t5_path =''):
     text_encoder.requires_grad_(False)
     return text_tokenizer, text_encoder
 
+
 def load_infinity(
-    rope2d_each_sa_layer, 
-    rope2d_normalized_by_hw, 
-    use_scale_schedule_embedding, 
-    pn, 
-    use_bit_label, 
-    add_lvl_embeding_only_first_block, 
-    model_path='', 
-    scale_schedule=None, 
-    vae=None, 
-    device='cuda', 
+    rope2d_each_sa_layer,
+    rope2d_normalized_by_hw,
+    use_scale_schedule_embedding,
+    pn,
+    use_bit_label,
+    add_lvl_embeding_only_first_block,
+    model_path='',
+    scale_schedule=None,
+    vae=None,
+    device='cuda',
     model_kwargs=None,
     text_channels=2048,
     apply_spatial_patchify=0,
@@ -176,7 +187,7 @@ def load_infinity(
 ):
     print(f'[Loading Infinity]')
     text_maxlen = 512
-    with torch.cuda.amp.autocast(enabled=True, dtype=torch.bfloat16, cache_enabled=True), torch.no_grad():
+    with torch.amp.autocast("cuda", enabled=True, dtype=torch.bfloat16, cache_enabled=True), torch.no_grad():
         infinity_test: Infinity = Infinity(
             vae_local=vae, text_channels=text_channels, text_maxlen=text_maxlen,
             shared_aln=True, raw_scale_schedule=scale_schedule,
@@ -195,7 +206,8 @@ def load_infinity(
             train_h_div_w_list=[1.0],
             **model_kwargs,
         ).to(device=device)
-        print(f'[you selected Infinity with {model_kwargs=}] model size: {sum(p.numel() for p in infinity_test.parameters())/1e9:.2f}B, bf16={bf16}')
+        print(
+            f'[you selected Infinity with {model_kwargs=}] model size: {sum(p.numel() for p in infinity_test.parameters())/1e9:.2f}B, bf16={bf16}')
 
         if bf16:
             for block in infinity_test.unregistered_blocks:
@@ -217,6 +229,7 @@ def load_infinity(
         infinity_test.rng = torch.Generator(device=device)
         return infinity_test
 
+
 def transform(pil_img, tgt_h, tgt_w):
     width, height = pil_img.size
     if width / height <= tgt_w / tgt_h:
@@ -232,6 +245,7 @@ def transform(pil_img, tgt_h, tgt_w):
     crop_x = (arr.shape[1] - tgt_w) // 2
     im = to_tensor(arr[crop_y: crop_y + tgt_h, crop_x: crop_x + tgt_w])
     return im.add(im).add_(-1)
+
 
 def joint_vi_vae_encode_decode(vae, image_path, scale_schedule, device, tgt_h, tgt_w):
     pil_image = Image.open(image_path).convert('RGB')
@@ -254,32 +268,34 @@ def joint_vi_vae_encode_decode(vae, image_path, scale_schedule, device, tgt_h, t
     print(recons_img.shape, gt_img.shape)
     return gt_img, recons_img, all_bit_indices
 
+
 def load_visual_tokenizer(args):
     device = torch.device('cuda' if torch.cuda.is_available() else 'cpu')
     # load vae
-    if args.vae_type in [14,16,18,20,24,32,64]:
+    if args.vae_type in [14, 16, 18, 20, 24, 32, 64]:
         from infinity.models.bsq_vae.vae import vae_model
         schedule_mode = "dynamic"
         codebook_dim = args.vae_type
         codebook_size = 2**codebook_dim
         if args.apply_spatial_patchify:
             patch_size = 8
-            encoder_ch_mult=[1, 2, 4, 4]
-            decoder_ch_mult=[1, 2, 4, 4]
+            encoder_ch_mult = [1, 2, 4, 4]
+            decoder_ch_mult = [1, 2, 4, 4]
         else:
             patch_size = 16
-            encoder_ch_mult=[1, 2, 4, 4, 4]
-            decoder_ch_mult=[1, 2, 4, 4, 4]
-        vae = vae_model(args.vae_path, schedule_mode, codebook_dim, codebook_size, patch_size=patch_size, 
+            encoder_ch_mult = [1, 2, 4, 4, 4]
+            decoder_ch_mult = [1, 2, 4, 4, 4]
+        vae = vae_model(args.vae_path, schedule_mode, codebook_dim, codebook_size, patch_size=patch_size,
                         encoder_ch_mult=encoder_ch_mult, decoder_ch_mult=decoder_ch_mult, test_mode=True).to(device)
     else:
         raise ValueError(f'vae_type={args.vae_type} not supported')
     return vae
 
+
 def load_transformer(vae, args):
     device = torch.device('cuda' if torch.cuda.is_available() else 'cpu')
     model_path = args.model_path
-    if args.checkpoint_type == 'torch': 
+    if args.checkpoint_type == 'torch':
         # copy large model to local; save slim to local; and copy slim to nas; load local slim model
         if osp.exists(args.cache_dir):
             local_model_path = osp.join(args.cache_dir, 'tmp', model_path.replace('/', '_'))
@@ -313,7 +329,8 @@ def load_transformer(vae, args):
         slim_model_path = model_path
 
     if args.model_type == 'infinity_2b':
-        kwargs_model = dict(depth=32, embed_dim=2048, num_heads=2048//128, drop_path_rate=0.1, mlp_ratio=4, block_chunks=8) # 2b model
+        kwargs_model = dict(depth=32, embed_dim=2048, num_heads=2048 // 128,
+                            drop_path_rate=0.1, mlp_ratio=4, block_chunks=8)  # 2b model
     elif args.model_type == 'infinity_8b':
         kwargs_model = dict(depth=40, embed_dim=3584, num_heads=28, drop_path_rate=0.1, mlp_ratio=4, block_chunks=8)
     elif args.model_type == 'infinity_layer12':
@@ -329,16 +346,16 @@ def load_transformer(vae, args):
     elif args.model_type == 'infinity_layer48':
         kwargs_model = dict(depth=48, embed_dim=3360, num_heads=28, drop_path_rate=0.1, mlp_ratio=4, block_chunks=4)
     infinity = load_infinity(
-        rope2d_each_sa_layer=args.rope2d_each_sa_layer, 
+        rope2d_each_sa_layer=args.rope2d_each_sa_layer,
         rope2d_normalized_by_hw=args.rope2d_normalized_by_hw,
         use_scale_schedule_embedding=args.use_scale_schedule_embedding,
         pn=args.pn,
-        use_bit_label=args.use_bit_label, 
-        add_lvl_embeding_only_first_block=args.add_lvl_embeding_only_first_block, 
-        model_path=slim_model_path, 
-        scale_schedule=None, 
-        vae=vae, 
-        device=device, 
+        use_bit_label=args.use_bit_label,
+        add_lvl_embeding_only_first_block=args.add_lvl_embeding_only_first_block,
+        model_path=slim_model_path,
+        scale_schedule=None,
+        vae=vae,
+        device=device,
         model_kwargs=kwargs_model,
         text_channels=args.text_channels,
         apply_spatial_patchify=args.apply_spatial_patchify,
@@ -348,33 +365,36 @@ def load_transformer(vae, args):
     )
     return infinity
 
+
 def add_common_arguments(parser):
     parser.add_argument('--cfg', type=str, default='3')
     parser.add_argument('--tau', type=float, default=1)
-    parser.add_argument('--pn', type=str, required=True, choices=['0.06M', '0.25M', '1M'])
-    parser.add_argument('--model_path', type=str, required=True)
+    parser.add_argument('--pn', type=str, default='1M', choices=['0.06M', '0.25M', '1M'])
+    parser.add_argument('--model_path', type=str, default=None)
     parser.add_argument('--cfg_insertion_layer', type=int, default=0)
     parser.add_argument('--vae_type', type=int, default=1)
     parser.add_argument('--vae_path', type=str, default='')
-    parser.add_argument('--add_lvl_embeding_only_first_block', type=int, default=0, choices=[0,1])
-    parser.add_argument('--use_bit_label', type=int, default=1, choices=[0,1])
+    parser.add_argument('--add_lvl_embeding_only_first_block', type=int, default=0, choices=[0, 1])
+    parser.add_argument('--use_bit_label', type=int, default=1, choices=[0, 1])
     parser.add_argument('--model_type', type=str, default='infinity_2b')
-    parser.add_argument('--rope2d_each_sa_layer', type=int, default=1, choices=[0,1])
-    parser.add_argument('--rope2d_normalized_by_hw', type=int, default=2, choices=[0,1,2])
-    parser.add_argument('--use_scale_schedule_embedding', type=int, default=0, choices=[0,1])
-    parser.add_argument('--sampling_per_bits', type=int, default=1, choices=[1,2,4,8,16])
+    parser.add_argument('--rope2d_each_sa_layer', type=int, default=1, choices=[0, 1])
+    parser.add_argument('--rope2d_normalized_by_hw', type=int, default=2, choices=[0, 1, 2])
+    parser.add_argument('--use_scale_schedule_embedding', type=int, default=0, choices=[0, 1])
+    parser.add_argument('--sampling_per_bits', type=int, default=1, choices=[1, 2, 4, 8, 16])
     parser.add_argument('--text_encoder_ckpt', type=str, default='')
     parser.add_argument('--text_channels', type=int, default=2048)
-    parser.add_argument('--apply_spatial_patchify', type=int, default=0, choices=[0,1])
+    parser.add_argument('--apply_spatial_patchify', type=int, default=0, choices=[0, 1])
     parser.add_argument('--h_div_w_template', type=float, default=1.000)
-    parser.add_argument('--use_flex_attn', type=int, default=0, choices=[0,1])
-    parser.add_argument('--enable_positive_prompt', type=int, default=0, choices=[0,1])
+    parser.add_argument('--use_flex_attn', type=int, default=0, choices=[0, 1])
+    parser.add_argument('--enable_positive_prompt', type=int, default=0, choices=[0, 1])
     parser.add_argument('--cache_dir', type=str, default='/dev/shm')
-    parser.add_argument('--enable_model_cache', type=int, default=0, choices=[0,1])
+    parser.add_argument('--enable_model_cache', type=int, default=0, choices=[0, 1])
     parser.add_argument('--checkpoint_type', type=str, default='torch')
     parser.add_argument('--seed', type=int, default=0)
-    parser.add_argument('--bf16', type=int, default=1, choices=[0,1])
-    
+    parser.add_argument('--bf16', type=int, default=1, choices=[0, 1])
+    parser.add_argument('--quant_config', type=str,
+                        default='/home/shaoyuantian/program/QInfinity/q_config/quant_config.json',
+                        help='Path to JSON quant config file')
 
 
 if __name__ == '__main__':
@@ -388,18 +408,18 @@ if __name__ == '__main__':
     args.cfg = list(map(float, args.cfg.split(',')))
     if len(args.cfg) == 1:
         args.cfg = args.cfg[0]
-    
+
     # load text encoder
-    text_tokenizer, text_encoder = load_tokenizer(t5_path =args.text_encoder_ckpt)
+    text_tokenizer, text_encoder = load_tokenizer(t5_path=args.text_encoder_ckpt)
     # load vae
     vae = load_visual_tokenizer(args)
     # load infinity
     infinity = load_transformer(vae, args)
-    
-    scale_schedule = dynamic_resolution_h_w[args.h_div_w_template][args.pn]['scales']
-    scale_schedule = [ (1, h, w) for (_, h, w) in scale_schedule]
 
-    with autocast(dtype=torch.bfloat16):
+    scale_schedule = dynamic_resolution_h_w[args.h_div_w_template][args.pn]['scales']
+    scale_schedule = [(1, h, w) for (_, h, w) in scale_schedule]
+
+    with torch.amp.autocast("cuda", dtype=torch.bfloat16):
         with torch.no_grad():
             generated_image = gen_one_img(
                 infinity,

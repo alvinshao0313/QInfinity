@@ -8,6 +8,11 @@ import shutil
 import glob
 import re
 import sys
+# Ensure repo root is on sys.path so we can import the local `infinity` package
+# `infer4eval.py` lives in evaluation/gen_eval, so go two levels up to the repo root
+repo_root = os.path.abspath(os.path.join(os.path.dirname(__file__), '..', '..'))
+if repo_root not in sys.path:
+    sys.path.insert(0, repo_root)
 
 import cv2
 import tqdm
@@ -17,7 +22,7 @@ from pytorch_lightning import seed_everything
 
 from infinity.utils.csv_util import load_csv_as_dicts, write_dicts2csv_file
 from tools.run_infinity import *
-from conf import HF_TOKEN, HF_HOME
+from tools.conf import HF_TOKEN, HF_HOME
 
 # set environment variables
 os.environ['HF_TOKEN'] = HF_TOKEN
@@ -31,14 +36,24 @@ if __name__ == '__main__':
     parser.add_argument('--outdir', type=str, default='')
     parser.add_argument('--n_samples', type=int, default=10)
     parser.add_argument('--metadata_file', type=str, default='evaluation/image_reward/benchmark-prompts.json')
-    parser.add_argument('--rewrite_prompt', type=int, default=0, choices=[0,1])
+    parser.add_argument('--rewrite_prompt', type=int, default=0, choices=[0, 1])
     args = parser.parse_args()
 
     # parse cfg
     args.cfg = list(map(float, args.cfg.split(',')))
     if len(args.cfg) == 1:
         args.cfg = args.cfg[0]
-    
+
+    os.makedirs(args.outdir, exist_ok=True)
+    print(f"Output directory: {args.outdir}")
+
+    # Save args to JSON in parent directory
+    parent_dir = os.path.dirname(args.outdir.rstrip(os.sep))
+    json_path = os.path.join(parent_dir, 'args.json')
+    with open(json_path, 'w') as f:
+        json.dump(vars(args), f, indent=4)
+    print(f"Saved args to: {json_path}")
+
     with open(args.metadata_file) as fp:
         metadatas = json.load(fp)
 
@@ -57,7 +72,8 @@ if __name__ == '__main__':
         ).to("cuda")
     elif args.model_type == 'sd3':
         from diffusers import StableDiffusion3Pipeline
-        pipe = StableDiffusion3Pipeline.from_pretrained("stabilityai/stable-diffusion-3-medium-diffusers", torch_dtype=torch.float16)
+        pipe = StableDiffusion3Pipeline.from_pretrained(
+            "stabilityai/stable-diffusion-3-medium-diffusers", torch_dtype=torch.float16)
         pipe = pipe.to("cuda")
     elif args.model_type == 'pixart_sigma':
         from diffusers import PixArtSigmaPipeline
@@ -81,7 +97,7 @@ if __name__ == '__main__':
         if args.rewrite_prompt:
             from tools.prompt_rewriter import PromptRewriter
             prompt_rewriter = PromptRewriter(system='', few_shot_history=[])
-    
+
     save_metadatas = []
     for index, metadata in enumerate(metadatas):
         seed_everything(args.seed)
@@ -98,9 +114,10 @@ if __name__ == '__main__':
             input_key_val = extract_key_val(refined_prompt)
             prompt = input_key_val['prompt']
             print(f'prompt: {prompt}, refined_prompt: {refined_prompt}')
-        
+
         images = []
-        for _ in range(args.n_samples):
+        for samlpe_idx in range(args.n_samples):
+            seed = args.seed + (index * args.n_samples) + samlpe_idx
             t1 = time.time()
             if args.model_type == 'sdxl':
                 image = base(
@@ -150,13 +167,17 @@ if __name__ == '__main__':
                 scale_schedule = dynamic_resolution_h_w[h_div_w_template][args.pn]['scales']
                 scale_schedule = [(1, h, w) for (_, h, w) in scale_schedule]
                 tgt_h, tgt_w = dynamic_resolution_h_w[h_div_w_template][args.pn]['pixel']
-                image = gen_one_img(infinity, vae, text_tokenizer, text_encoder, prompt, tau_list=tau, cfg_sc=3, cfg_list=cfg, scale_schedule=scale_schedule, cfg_insertion_layer=[args.cfg_insertion_layer], vae_type=args.vae_type)
+                image = gen_one_img(infinity, vae, text_tokenizer, text_encoder,
+                                    prompt, tau_list=tau, cfg_sc=3, cfg_list=cfg,
+                                    g_seed=seed, scale_schedule=scale_schedule,
+                                    cfg_insertion_layer=[args.cfg_insertion_layer],
+                                    vae_type=args.vae_type)
             else:
                 raise ValueError
             t2 = time.time()
             print(f'{args.model_type} infer one image takes {t2-t1:.2f}s')
             images.append(image)
-        
+
         os.makedirs(sample_path, exist_ok=True)
         metadata['gen_image_paths'] = []
         for i, image in enumerate(images):

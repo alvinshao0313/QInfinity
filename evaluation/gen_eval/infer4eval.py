@@ -8,6 +8,11 @@ import shutil
 import glob
 import re
 import sys
+# Ensure repo root is on sys.path so we can import the local `infinity` package
+# `infer4eval.py` lives in evaluation/gen_eval, so go two levels up to the repo root
+repo_root = os.path.abspath(os.path.join(os.path.dirname(__file__), '..', '..'))
+if repo_root not in sys.path:
+    sys.path.insert(0, repo_root)
 
 import cv2
 import tqdm
@@ -17,7 +22,7 @@ from pytorch_lightning import seed_everything
 
 from infinity.utils.csv_util import load_csv_as_dicts, write_dicts2csv_file
 from tools.run_infinity import *
-from conf import HF_TOKEN, HF_HOME
+from tools.conf import HF_TOKEN, HF_HOME
 
 # set environment variables
 os.environ['HF_TOKEN'] = HF_TOKEN
@@ -31,18 +36,28 @@ if __name__ == '__main__':
     parser.add_argument('--outdir', type=str, default='')
     parser.add_argument('--n_samples', type=int, default=4)
     parser.add_argument('--metadata_file', type=str, default='evaluation/gen_eval/prompts/evaluation_metadata.jsonl')
-    parser.add_argument('--rewrite_prompt', type=int, default=0, choices=[0,1])
-    parser.add_argument('--load_rewrite_prompt_cache', type=int, default=1, choices=[0,1])
+    parser.add_argument('--rewrite_prompt', type=int, default=0, choices=[0, 1])
+    parser.add_argument('--load_rewrite_prompt_cache', type=int, default=1, choices=[0, 1])
     args = parser.parse_args()
 
     # parse cfg
     args.cfg = list(map(float, args.cfg.split(',')))
     if len(args.cfg) == 1:
         args.cfg = args.cfg[0]
-    
+
+    os.makedirs(args.outdir, exist_ok=True)
+    print(f"Output directory: {args.outdir}")
+
+    # Save args to JSON in parent directory
+    parent_dir = os.path.dirname(args.outdir.rstrip(os.sep))
+    json_path = os.path.join(parent_dir, 'args.json')
+    with open(json_path, 'w') as f:
+        json.dump(vars(args), f, indent=4)
+    print(f"Saved args to: {json_path}")
+
     with open(args.metadata_file) as fp:
         metadatas = [json.loads(line) for line in fp]
-    
+
     prompt_rewrite_cache_file = osp.join('evaluation/gen_eval', 'prompt_rewrite_cache.json')
     if osp.exists(prompt_rewrite_cache_file):
         with open(prompt_rewrite_cache_file, 'r') as f:
@@ -57,7 +72,7 @@ if __name__ == '__main__':
         pipe = FluxPipeline.from_pretrained("black-forest-labs/FLUX.1-schnell", torch_dtype=torch.bfloat16).to("cuda")
     elif 'infinity' in args.model_type:
         # load text encoder
-        text_tokenizer, text_encoder = load_tokenizer(t5_path =args.text_encoder_ckpt)
+        text_tokenizer, text_encoder = load_tokenizer(t5_path=args.text_encoder_ckpt)
         # load vae
         vae = load_visual_tokenizer(args)
         # load infinity
@@ -91,10 +106,13 @@ if __name__ == '__main__':
                 prompt = input_key_val['prompt']
                 prompt_rewrite_cache[prompt] = prompt
             print(f'old_prompt: {old_prompt}, refined_prompt: {prompt}')
-            
+
         images = []
         for sample_j in range(args.n_samples):
             print(f"Generating {sample_j+1} of {args.n_samples}, prompt={prompt}")
+            # Important! for reproducibility, e.g. 4 samples of same prompt will same
+            seed = args.seed + (index * args.n_samples) + sample_j
+
             t1 = time.time()
             if args.model_type == 'flux_1_dev':
                 image = pipe(
@@ -123,7 +141,11 @@ if __name__ == '__main__':
                 scale_schedule = dynamic_resolution_h_w[h_div_w_template][args.pn]['scales']
                 scale_schedule = [(1, h, w) for (_, h, w) in scale_schedule]
                 tgt_h, tgt_w = dynamic_resolution_h_w[h_div_w_template][args.pn]['pixel']
-                image = gen_one_img(infinity, vae, text_tokenizer, text_encoder, prompt, tau_list=tau, cfg_sc=3, cfg_list=cfg, scale_schedule=scale_schedule, cfg_insertion_layer=[args.cfg_insertion_layer], vae_type=args.vae_type)
+                image = gen_one_img(infinity, vae, text_tokenizer, text_encoder,
+                                    prompt, tau_list=tau, cfg_sc=3, cfg_list=cfg,
+                                    g_seed=seed, scale_schedule=scale_schedule,
+                                    cfg_insertion_layer=[args.cfg_insertion_layer],
+                                    vae_type=args.vae_type)
             else:
                 raise ValueError
             t2 = time.time()
@@ -135,6 +157,6 @@ if __name__ == '__main__':
                 cv2.imwrite(save_file, image.cpu().numpy())
             else:
                 image.save(save_file)
-    
+
         with open(prompt_rewrite_cache_file, 'w') as f:
             json.dump(prompt_rewrite_cache, f, indent=2)

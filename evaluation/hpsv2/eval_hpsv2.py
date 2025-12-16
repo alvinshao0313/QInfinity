@@ -8,6 +8,11 @@ import shutil
 import glob
 import re
 import sys
+# Ensure repo root is on sys.path so we can import the local `infinity` package
+# `infer4eval.py` lives in evaluation/gen_eval, so go two levels up to the repo root
+repo_root = os.path.abspath(os.path.join(os.path.dirname(__file__), '..', '..'))
+if repo_root not in sys.path:
+    sys.path.insert(0, repo_root)
 
 import cv2
 import hpsv2
@@ -17,12 +22,13 @@ from pytorch_lightning import seed_everything
 
 from infinity.utils.csv_util import load_csv_as_dicts, write_dicts2csv_file
 from tools.run_infinity import *
-from conf import HF_TOKEN, HF_HOME
+from tools.conf import HF_TOKEN, HF_HOME
 
 # set environment variables
 os.environ['HF_TOKEN'] = HF_TOKEN
 os.environ['HF_HOME'] = HF_HOME
 os.environ['XFORMERS_FORCE_DISABLE_TRITON'] = '1'
+
 
 def extract_key_val(text):
     pattern = r'<(.+?):(.+?)>'
@@ -38,13 +44,23 @@ if __name__ == '__main__':
     add_common_arguments(parser)
     parser.add_argument('--outdir', type=str, default='')
     parser.add_argument('--n_samples', type=int, default=1)
-    parser.add_argument('--rewrite_prompt', type=int, default=0, choices=[0,1])
+    parser.add_argument('--rewrite_prompt', type=int, default=0, choices=[0, 1])
     args = parser.parse_args()
 
     # parse cfg
     args.cfg = list(map(float, args.cfg.split(',')))
     if len(args.cfg) == 1:
         args.cfg = args.cfg[0]
+
+    os.makedirs(args.outdir, exist_ok=True)
+    print(f"Output directory: {args.outdir}")
+
+    # Save args to JSON in parent directory
+    parent_dir = os.path.dirname(args.outdir.rstrip(os.sep))
+    json_path = os.path.join(parent_dir, 'args.json')
+    with open(json_path, 'w') as f:
+        json.dump(vars(args), f, indent=4)
+    print(f"Saved args to: {json_path}")
 
     all_prompts = hpsv2.benchmark_prompts('all')
     seed_everything(args.seed)
@@ -65,7 +81,8 @@ if __name__ == '__main__':
         ).to("cuda")
     elif args.model_type == 'sd3':
         from diffusers import StableDiffusion3Pipeline
-        pipe = StableDiffusion3Pipeline.from_pretrained("stabilityai/stable-diffusion-3-medium-diffusers", torch_dtype=torch.float16)
+        pipe = StableDiffusion3Pipeline.from_pretrained(
+            "stabilityai/stable-diffusion-3-medium-diffusers", torch_dtype=torch.float16)
         pipe = pipe.to("cuda")
     elif args.model_type == 'pixart_sigma':
         from diffusers import PixArtSigmaPipeline
@@ -73,12 +90,14 @@ if __name__ == '__main__':
             "PixArt-alpha/PixArt-Sigma-XL-2-1024-MS", torch_dtype=torch.float16
         ).to("cuda")
     elif args.model_type == 'flux_1_dev':
+        from diffusers import FluxPipeline
         pipe = FluxPipeline.from_pretrained("black-forest-labs/FLUX.1-dev", torch_dtype=torch.bfloat16).to("cuda")
     elif args.model_type == 'flux_1_dev_schnell':
+        from diffusers import FluxPipeline
         pipe = FluxPipeline.from_pretrained("black-forest-labs/FLUX.1-schnell", torch_dtype=torch.bfloat16).to("cuda")
     elif 'infinity' in args.model_type:
         # load text encoder
-        text_tokenizer, text_encoder = load_tokenizer(t5_path =args.text_encoder_ckpt)
+        text_tokenizer, text_encoder = load_tokenizer(t5_path=args.text_encoder_ckpt)
         # load vae
         vae = load_visual_tokenizer(args)
         # load infinity
@@ -98,7 +117,7 @@ if __name__ == '__main__':
             ptr += 1
             if ptr % 10 == 0:
                 print(f'Generate {ptr}/{total} images...')
-            
+
             image_save_file_path = os.path.join(args.outdir, style, f"{idx:05d}.jpg")
             os.makedirs(osp.dirname(image_save_file_path), exist_ok=True)
 
@@ -109,9 +128,10 @@ if __name__ == '__main__':
                 input_key_val = extract_key_val(refined_prompt)
                 prompt = input_key_val['prompt']
                 print(f'prompt: {prompt}, refined_prompt: {refined_prompt}')
-            
+
             images = []
-            for _ in range(args.n_samples):
+            for samlpe_idx in range(args.n_samples):
+                seed = args.seed + (idx * args.n_samples) + samlpe_idx
                 t1 = time.time()
                 if args.model_type == 'sdxl':
                     image = base(
@@ -161,13 +181,17 @@ if __name__ == '__main__':
                     scale_schedule = dynamic_resolution_h_w[h_div_w_template][args.pn]['scales']
                     scale_schedule = [(1, h, w) for (_, h, w) in scale_schedule]
                     tgt_h, tgt_w = dynamic_resolution_h_w[h_div_w_template][args.pn]['pixel']
-                    image = gen_one_img(infinity, vae, text_tokenizer, text_encoder, prompt, tau_list=tau, cfg_sc=3, cfg_list=cfg, scale_schedule=scale_schedule, cfg_insertion_layer=[args.cfg_insertion_layer], vae_type=args.vae_type)
+                    image = gen_one_img(infinity, vae, text_tokenizer, text_encoder,
+                                        prompt, tau_list=tau, cfg_sc=3, cfg_list=cfg,
+                                        g_seed=seed, scale_schedule=scale_schedule,
+                                        cfg_insertion_layer=[args.cfg_insertion_layer],
+                                        vae_type=args.vae_type)
                 else:
                     raise ValueError
                 t2 = time.time()
                 print(f'{args.model_type} infer one image takes {t2-t1:.2f}s')
                 images.append(image)
-            
+
             assert len(images) == 1
             for i, image in enumerate(images):
                 if 'infinity' in args.model_type:

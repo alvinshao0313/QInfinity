@@ -11,6 +11,7 @@ import ImageReward as RM
 if __name__ == '__main__':
     parser = argparse.ArgumentParser()
     parser.add_argument("--meta_file", type=str, default="")
+    parser.add_argument("--results_path", type=str, default="")
     args = parser.parse_args()
 
     image_reward_model = RM.load("ImageReward-v1.0")
@@ -18,7 +19,7 @@ if __name__ == '__main__':
 
     with open(args.meta_file, 'r') as f:
         meta_infos = json.load(f)
-    
+
     average_image_reward = []
     average_clip_scores = []
     for meta in meta_infos:
@@ -28,9 +29,12 @@ if __name__ == '__main__':
         _, clip_scores = clip_model.inference_rank(prompt, image_paths)
         average_image_reward.extend(image_rewards)
         average_clip_scores.extend(clip_scores)
-        print(f'Average Image Reward of {len(meta_infos)} prompt and {len(average_image_reward)} images is {np.mean(average_image_reward):.4f}, Average CLIP Score is {np.mean(average_clip_scores):.4f}')
+        print(
+            f'Average Image Reward of {len(meta_infos)} prompt and {len(average_image_reward)} images is {np.mean(average_image_reward):.4f}, Average CLIP Score is {np.mean(average_clip_scores):.4f}')
     print(f'Average Image Reward of {len(meta_infos)} prompt and {len(average_image_reward)} images is {np.mean(average_image_reward):.4f}, Average CLIP Score is {np.mean(average_clip_scores):.4f}')
-    save_file = osp.join(osp.dirname(args.meta_file), 'image_reward_res.json')
+    if not osp.exists(args.results_path):
+        os.makedirs(osp.dirname(args.results_path), exist_ok=True)
+    save_file = osp.join(osp.dirname(args.results_path), 'image_reward_res.json')
     with open(save_file, 'w') as f:
         json.dump({
             'prompts': len(meta_infos),

@@ -15,17 +15,17 @@ from io import BytesIO
 from PIL import Image
 import openai
 
-from conf import GPT_AK
+from tools.conf import GPT_AK
 
 
 def encode_image(image_path, size=(512, 512)):
     """
     Resize an image and encode it as a Base64 string.
-    
+
     Args:
     - image_path (str): Path to the image file.
     - size (tuple): New size as a tuple, (width, height).
-    
+
     Returns:
     - str: Base64 encoded string of the resized image.
     """
@@ -66,6 +66,7 @@ FEW_SHOT_HISTORY = [
     {"role": "assistant", "content": "<prompt:Generate an image with the text 'Never Stop Learning' in chalkboard style.><cfg:3>"},
 ]
 
+
 class PromptRewriter(object):
     def __init__(self, system, few_shot_history):
         if not system:
@@ -77,7 +78,8 @@ class PromptRewriter(object):
 
     def rewrite(self, prompt):
         messages = self.system + self.few_shot_history + [{"role": "user", "content": prompt}]
-        result, _ = get_gpt_result(model_name='gpt-4o-2024-08-06', messages=messages, retry=5, ak=GPT_AK, return_json=False)
+        result, _ = get_gpt_result(model_name='gpt-4o-2024-08-06', messages=messages,
+                                   retry=5, ak=GPT_AK, return_json=False)
         assert result
         return result
 
@@ -105,7 +107,7 @@ def get_gpt_result(model_name='gpt-4o-2024-05-13', messages=None, retry=5, ak=No
                 completion = client.chat.completions.create(
                     model=model_name,
                     messages=messages,
-                    response_format={ "type": "json_object" },
+                    response_format={"type": "json_object"},
                 )
             else:
                 completion = client.chat.completions.create(
@@ -113,14 +115,15 @@ def get_gpt_result(model_name='gpt-4o-2024-05-13', messages=None, retry=5, ak=No
                     messages=messages,
                 )
             result = json.loads(completion.model_dump_json())['choices'][0]['message']['content']
-            return result,None
+            return result, None
         except Exception as e:
             traceback.print_exc()
-            if isinstance(e,KeyboardInterrupt):
+            if isinstance(e, KeyboardInterrupt):
                 exit(0)
-            sleep_time = 10 + random.randint(2,5)**(i+1)
+            sleep_time = 10 + random.randint(2, 5)**(i + 1)
             time.sleep(sleep_time)
     return None, -1
+
 
 if __name__ == '__main__':
     times = 0

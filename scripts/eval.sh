@@ -186,16 +186,16 @@ model_type=infinity_2b
 use_scale_schedule_embedding=0
 use_bit_label=1
 checkpoint_type='torch'
-infinity_model_path=weights/infinity_2b_reg.pth
+infinity_model_path=/home/shaoyuantian/program/pretrained_models/infinity/Infinity/infinity_2b_reg.pth
 out_dir_root=output/infinity_2b_evaluation
 vae_type=32
-vae_path=weights/infinity_vae_d32_reg.pth
+vae_path=/home/shaoyuantian/program/pretrained_models/infinity/Infinity/infinity_vae_d32reg.pth
 cfg=4
 tau=1
 rope2d_normalized_by_hw=2
 add_lvl_embeding_only_first_block=1
 rope2d_each_sa_layer=1
-text_encoder_ckpt=weights/flan-t5-xl
+text_encoder_ckpt=/home/shaoyuantian/program/pretrained_models/infinity/flan-t5-xl
 text_channels=2048
 apply_spatial_patchify=0
 cfg_insertion_layer=0
@@ -212,13 +212,13 @@ out_dir=${out_dir_root}/hpsv21_${sub_fix}
 # GenEval
 rewrite_prompt=1
 out_dir=${out_dir_root}/gen_eval_${sub_fix}_rewrite_prompt${rewrite_prompt}_round2_real_rewrite
-test_gen_eval
+# test_gen_eval
 
 # long caption fid
 long_caption_fid=1
 jsonl_filepath='[YOUR VAL JSONL FILEPATH]'
 out_dir=${out_dir_root}/val_long_caption_fid_${sub_fix}
-rm -rf ${out_dir}
+# rm -rf ${out_dir}
 # test_fid
 
 # test val loss

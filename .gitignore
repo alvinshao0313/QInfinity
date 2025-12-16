@@ -45,3 +45,6 @@ checkpoints
 ref.py
 wandb
 .DS_Store
+*.pt
+*.pth
+tools/conf.py
