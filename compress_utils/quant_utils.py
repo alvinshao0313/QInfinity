@@ -1,6 +1,6 @@
 import math
-import transformers
 import torch
+import torch.nn as nn
 from compress_utils import utils
 from torchao.quantization import int4_weight_only
 
@@ -350,14 +350,50 @@ class WeightQuantizer(torch.nn.Module):
         self.zero = self.zero.reshape(shape)
         return
 
+    def find_params_by_group(self, x):
+        # 1. 记录原始形状和状态
+        org_shape = x.shape
+        groupsize = self.groupsize if self.groupsize > 0 else org_shape[1]
+
+        # 2. 将权重重塑为 (总组数, 每组大小)
+        # 这样每一行就是一个独立的量化单元
+        x_grouped = x.reshape(-1, groupsize)
+
+        # 3. 临时开启 perchannel 模式并调用 find_params
+        # 在 find_params 看来，x_grouped 的每一行就是一个 "channel"
+        old_perchannel = self.perchannel
+        self.perchannel = True
+        self.find_params(x_grouped)
+        self.perchannel = old_perchannel
+
+        # 此时 self.scale 的形状是 (总组数, 1) 重塑形状 .repeat(1, groupsize).reshape(org_shape)
+        return
+
     # TODO: This should be better refactored into `forward`, which applies quantize and dequantize. A new method `quantize` should be added (if needed) to return the quantized integers and scales, like in ActQuantizer.
-    def quantize(self, x):
+    def quant_then_fuse(self, x):
         x_dtype = x.dtype
         if self.ready() and self.bits < 16:
             if self.sym:
                 return sym_quant_dequant(x, self.scale, self.maxq).to(x_dtype)
             return asym_quant_dequant(x, self.scale, self.zero,
                                       self.maxq).to(x_dtype)
+        return x
+
+    def quant_only(self, x):
+        if self.ready() and self.bits < 16:
+            org_shape = x.shape
+            # 如果是分组量化，先 reshape 进行量化，再 view 回去
+            if self.groupsize > 0:
+                x_in = x.reshape(-1, self.groupsize)
+            else:
+                x_in = x
+
+            if self.sym:
+                q = sym_quant(x_in, self.scale, self.maxq)[0]
+            else:
+                q = asym_quant(x_in, self.scale, self.zero, self.maxq)[0]
+
+            return q.reshape(org_shape)
         return x
 
     def enabled(self):
@@ -442,26 +478,115 @@ def model_add_accquant(model, quant_config):
 from torchao.quantization.utils import unpack_tinygemm_scales_and_zeros, pack_tinygemm_scales_and_zeros
 
 
-def modify_quantized_params(weight, new_scale, new_zero_point):
-    """
-    修改 version=1 (TensorCoreTiledLayout) 量化层的 scale 和 zero_point
-    """
-    # 确保是 TensorCoreTiledLayout 的实现
-    if not hasattr(weight, "tensor_impl") or not hasattr(weight.tensor_impl, "scale_and_zero"):
-        print("Not a TensorCoreTiledLayout quantized layer")
-        return
+class MultiScaleLinear4TorchAo(torch.nn.Module):
+    def __init__(self, linear: torch.nn.Linear):
+        super(MultiScaleLinear4TorchAo, self).__init__()
+        assert isinstance(linear, torch.nn.Linear)
+        self.linear = linear
+        self.scale_index = []
+        self.scales = {}
 
-    # 1. 解包
-    packed_params = weight.tensor_impl.scale_and_zero
-    scale, zero_point = unpack_tinygemm_scales_and_zeros(packed_params)
+    def forward(self, x, scale_idx):
+        if scale_idx in self.scale_index:
+            self.modify_quantized_params(
+                self.linear.weight,
+                self.scales[scale_idx]['scale'],
+                self.scales[scale_idx]['zero_point']
+            )
+        return self.linear(x)
 
-    # 2. 验证新参数的形状是否匹配
-    if scale.shape != new_scale.shape or zero_point.shape != new_zero_point.shape:
-        raise ValueError("New scale and zero_point must match the original shape.")
+    def modify_quantized_params(self, weight, new_scale, new_zero_point):
+        """
+        修改 version=1 (TensorCoreTiledLayout) 量化层的 scale 和 zero_point
+        """
+        # 确保是 TensorCoreTiledLayout 的实现
+        if not hasattr(weight, "tensor_impl") or not hasattr(weight.tensor_impl, "scale_and_zero"):
+            print("Not a TensorCoreTiledLayout quantized layer")
+            return
 
-    # 3. 重新打包
-    # 注意：需要保持原始的数据类型
-    new_packed = pack_tinygemm_scales_and_zeros(new_scale, new_zero_point, scale.dtype)
+        # 1. 解包
+        packed_params = weight.tensor_impl.scale_and_zero
+        scale, zero_point = unpack_tinygemm_scales_and_zeros(packed_params)
 
-    # 4. 赋值回去
-    weight.tensor_impl.scale_and_zero = new_packed
+        # 2. 验证新参数的形状是否匹配
+        if scale.shape != new_scale.shape or zero_point.shape != new_zero_point.shape:
+            raise ValueError("New scale and zero_point must match the original shape.")
+
+        # 3. 重新打包
+        # 注意：需要保持原始的数据类型
+        new_packed = pack_tinygemm_scales_and_zeros(new_scale, new_zero_point, scale.dtype)
+
+        # 4. 赋值回去
+        weight.tensor_impl.scale_and_zero = new_packed
+
+
+class MuitlScaleLinear(torch.nn.Module):
+    def __init__(self, linear: torch.nn.Linear,
+                 fintune_scales: list, group_size: int, sym: bool, int_w: bool = False):
+        super(MuitlScaleLinear, self).__init__()
+        self.linear = linear
+        assert int_w, "先将linear量化为整数权重"
+        self.fintune_scales = fintune_scales  # 支持的scale列表, 一个int list
+        self.group_size = group_size
+        self.sym = sym
+
+    def forward(self, x, patch_len=None):
+        patch_len = x.shape[1] if patch_len is None else patch_len
+        shape = self.linear.weight.shape
+        if int(math.sqrt(patch_len)) in self.fintune_scales:
+            scale = int(math.sqrt(patch_len))
+            w_scale = getattr(self, f's{scale}_weight_scale')
+            w_zero = getattr(self, f's{scale}_weight_zero', None)
+            dq_w = sym_dequant(self.linear.weight.data.reshape(-1, self.group_size), w_scale).reshape(
+                shape) if w_zero is None else asym_dequant(self.linear.weight.data.reshape(-1, self.group_size), w_scale, w_zero).reshape(shape)
+            output = torch.nn.functional.linear(x, dq_w, self.linear.bias)
+            return output
+        else:
+            w_scale = getattr(self, f'init_weight_scale')
+            w_zero = getattr(self, f'init_weight_zero', None)
+            dq_w = sym_dequant(self.linear.weight.data.reshape(-1, self.group_size), w_scale).reshape(
+                shape) if w_zero is None else asym_dequant(self.linear.weight.data.reshape(-1, self.group_size), w_scale, w_zero).reshape(shape)
+            output = torch.nn.functional.linear(x, dq_w, self.linear.bias)
+            return output
+
+    def init_weight_lnable_params(self):
+        w_scale = getattr(self, f'init_weight_scale')
+        w_zero = getattr(self, f'init_weight_zero', None)
+        learnable_scales = []
+        for scale in self.fintune_scales:
+            setattr(self, f's{scale}_weight_scale', nn.Parameter(w_scale.clone()))
+            learnable_scales.append(getattr(self, f's{scale}_weight_scale'))
+            if w_zero is not None:
+                setattr(self, f's{scale}_weight_zero', nn.Parameter(w_zero.clone()))
+                learnable_scales.append(getattr(self, f's{scale}_weight_zero'))
+            else:
+                setattr(self, f's{scale}_weight_zero', None)
+        return learnable_scales
+
+
+class OneScaleLinear(torch.nn.Module):
+    def __init__(self, linear: torch.nn.Linear,
+                 fintune_scales: list, group_size: int, sym: bool, int_w: bool = False):
+        super(OneScaleLinear, self).__init__()
+        self.linear = linear
+        assert int_w, "先将linear量化为整数权重"
+        self.fintune_scales = fintune_scales  # 支持的scale列表, 一个int list
+        self.group_size = group_size
+        self.sym = sym
+
+    def forward(self, x, patch_len=None):
+        patch_len = x.shape[1] if patch_len is None else patch_len
+        shape = self.linear.weight.shape
+        w_scale = getattr(self, f'init_weight_scale')
+        w_zero = getattr(self, f'init_weight_zero', None)
+        dq_w = sym_dequant(self.linear.weight.data.reshape(-1, self.group_size), w_scale).reshape(
+            shape) if w_zero is None else asym_dequant(self.linear.weight.data.reshape(-1, self.group_size), w_scale, w_zero).reshape(shape)
+        output = torch.nn.functional.linear(x, dq_w, self.linear.bias)
+        return output
+
+    def init_weight_lnable_params(self):
+        learnable_scales = []
+        learnable_scales.append(getattr(self, f'init_weight_scale'))
+        if getattr(self, f'init_weight_zero', None) is not None:
+            learnable_scales.append(getattr(self, f'init_weight_zero'))
+        return learnable_scales

@@ -11,10 +11,10 @@ fi
 # model_type=infinity_8b
 model_type=infinity_2b
 
-out_dir_root=./output/${model_type}_evaluation
+out_dir_root=./output/ft_${model_type}_evaluation
 if [ "$model_type" == "infinity_2b" ]; then
     checkpoint_type='torch'
-    infinity_model_path=$1 #/home/shaoyuantian/program/pretrained_models/infinity/Infinity/infinity_2b_reg.pth
+    infinity_model_path=/home/shaoyuantian/program/pretrained_models/infinity/Infinity/infinity_2b_reg.pth
     vae_type=32
     vae_path=/home/shaoyuantian/program/pretrained_models/infinity/Infinity/infinity_vae_d32reg.pth
     apply_spatial_patchify=0
@@ -43,7 +43,8 @@ rope2d_each_sa_layer=1
 text_encoder_ckpt=/home/shaoyuantian/program/pretrained_models/infinity/flan-t5-xl
 text_channels=2048
 cfg_insertion_layer=0
-sub_fix=cfg${cfg}_tau${tau}_cfg_insertion_layer${cfg_insertion_layer}_20251216_085852 # $(date +%Y%m%d_%H%M%S)
+sub_fix=cfg${cfg}_tau${tau}_cfg_insertion_layer${cfg_insertion_layer}_$(date +%Y%m%d_%H%M%S)
+local_qmodel_path=$1
 
 # DDP Settings
 NUM_GPUS=4
@@ -70,17 +71,20 @@ test_fid() {
     --checkpoint_type ${checkpoint_type} \
     --text_encoder_ckpt ${text_encoder_ckpt} \
     --text_channels ${text_channels} \
+    --local_qmodel_path ${local_qmodel_path} \
     --apply_spatial_patchify ${apply_spatial_patchify} \
     --cfg_insertion_layer ${cfg_insertion_layer} \
     --out_dir  ${out_dir} \
     --gt_path ${gt_path} \
-    --category people
+    --category ${category}
     
 }
 
 conda activate var
 
 out_dir=${out_dir_root}/mjhq_fid_${sub_fix}
-gt_path=/home/shaoyuantian/program/QInfinity/data/MJHQ30K
-
+gt_path=/home/shaoyuantian/program/QInfinity/data/infinity_2b_MJHQ30K/mjhq_fid_cfg4_tau1_cfg_insertion_layer0
+category=food
 test_fid
+
+rm -rf ${out_dir}/${category}

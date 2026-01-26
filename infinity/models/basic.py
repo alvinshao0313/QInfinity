@@ -395,7 +395,7 @@ class CrossAttention(nn.Module):
 
         # kv_compact = F.linear(kv_compact, weight=self.mat_kv.weight, bias=torch.cat(
         #     (self.zero_k_bias, self.v_bias))).view(N, 2, self.num_heads, self.head_dim)  # NC => N2Hc
-        self.mat_kv.bias = nn.Parameter(torch.cat((self.zero_k_bias, self.v_bias)))
+        self.mat_kv.bias = nn.Parameter(torch.cat((self.zero_k_bias, self.v_bias)))  # 重构，便于GPTQ运行
         kv_compact = self.mat_kv(kv_compact).view(N, 2, self.num_heads, self.head_dim)  # NC => N2Hc
         self.mat_kv.bias = None
         # attn_bias = xformers.ops.fmha.BlockDiagonalMask.from_seqlens
@@ -550,12 +550,12 @@ class CrossAttnBlock(nn.Module):
             x = x + self.ca(self.ca_norm(x), ca_kv).float().mul_(self.ca_gamma)
             # this mul(gamma2) cannot be in-placed cuz we possibly use FusedMLP
             x = x + self.drop_path(self.ffn(self.ln_wo_grad(x.float()).mul(scale2.add(1)).add_(shift2)).mul(gamma2))
-        else:
+        else:  # in this branch
             x_sa = self.fused_norm_func(C=self.C, eps=self.norm_eps, x=x, scale=scale1, shift=shift1)
             if self.checkpointing_sa_only and self.training:
                 x_sa = checkpoint(self.sa, x_sa, attn_bias_or_two_vector, attn_fn,
                                   scale_schedule, rope2d_freqs_grid, use_reentrant=False)
-            else:
+            else:   # in this branch
                 x_sa = self.sa(x_sa, attn_bias_or_two_vector, attn_fn,
                                scale_schedule, rope2d_freqs_grid, scale_ind=scale_ind)
             x = x + self.drop_path(x_sa.mul_(gamma1))

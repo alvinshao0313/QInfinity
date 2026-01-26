@@ -11,7 +11,8 @@ fi
 infer_eval_image_reward() {
     # 确定环境是生成环境 var
     conda activate var
-
+    
+    mkdir -p ${out_dir}/images
     # step 1, infer images
     torchrun --nproc_per_node=4 evaluation/image_reward/infer4eval_ddp.py \
     --cfg ${cfg} \

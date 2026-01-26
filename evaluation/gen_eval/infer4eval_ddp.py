@@ -91,9 +91,9 @@ if __name__ == '__main__':
         #     from tools.prompt_rewriter import PromptRewriter
         #     prompt_rewriter = PromptRewriter(system='', few_shot_history=[])
 
+    seed_everything(args.seed)
     # for index, metadata in enumerate(metadatas):
     for index in trange(start_idx, end_idx, disable=rank != 0, desc=f"Rank {rank}"):
-        seed_everything(args.seed)
         # seed_everything(args.seed + index) # Use a different seed for each prompt
         metadata = metadatas[index]
 

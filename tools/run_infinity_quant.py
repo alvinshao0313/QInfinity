@@ -3,33 +3,20 @@ os.environ["TOKENIZERS_PARALLELISM"] = "false"
 import os.path as osp
 import sys
 sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), '..')))
-from typing import List
-import math
-import time
-import hashlib
-import yaml
+# 如果是debug模式，则指定GPU
+if os.getenv("DEBUG_MODE") == "1":
+    os.environ["CUDA_VISIBLE_DEVICES"] = "6"
+
 import argparse
 import json
 import shutil
-import re
 
 import cv2
-import numpy as np
 import torch
 torch._dynamo.config.cache_size_limit = 64
-import pandas as pd
-from transformers import AutoTokenizer, T5TokenizerFast
-from transformers.models.t5.modeling_t5 import T5EncoderModel
-from PIL import Image, ImageEnhance
-import torch.nn.functional as F
-
-from infinity.models.infinity import Infinity
 from infinity.models.basic import *
-import PIL.Image as PImage
-from torchvision.transforms.functional import to_tensor
-from infinity.utils.dynamic_resolution import dynamic_resolution_h_w, h_div_w_templates
-import matplotlib.pyplot as plt
-from compress_utils import quant_utils, gptq_utils, utils
+from infinity.utils.dynamic_resolution import dynamic_resolution_h_w
+from compress_utils import quant_utils, gptq_utils, utils, fintune_scale
 from tools.run_infinity import *
 
 
@@ -38,8 +25,13 @@ if __name__ == '__main__':
     add_common_arguments(parser)
     parser.add_argument('--prompt', type=str, default='a dog')
     parser.add_argument('--save_file', type=str, default='./tmp.jpg')
-    parser.add_argument('--save_qmodel_path', type=str, default='./int2_model',
+    parser.add_argument('--save_qmodel_path', type=str, default='',
                         help='Path to save quantized model')
+    parser.add_argument('--no_mutli_scale', action='store_true', help='Do not use multi-scale for fintuning')
+    parser.add_argument('--quant_config', type=str,
+                        default='/home/shaoyuantian/program/QInfinity/q_config/quant_config.json',
+                        help='Path to JSON quant config file')
+    parser.add_argument('--save_as_dict', action='store_true', help='Save quantized model as a dictionary')
     args = parser.parse_args()
 
     """ 设置推理参数
@@ -110,19 +102,29 @@ if __name__ == '__main__':
                                                   vae_type=args.vae_type,
                                                   sampling_per_bits=args.sampling_per_bits,
                                                   enable_positive_prompt=args.enable_positive_prompt,)
-    if args.save_qmodel_path:
+        if q_config.fintune_scales is not None and len(q_config.fintune_scales) > 0:
+            fintune_scale.fintune_scale(infinity, 'cuda', q_config, scale_schedule,
+                                        mutli_scale=(not args.no_mutli_scale))
+            args.save_as_dict = True  # 保存微调后的 scale，需要保存为 dict 格式
+    if args.save_qmodel_path != '':
         s_tag = '2b' if '2b' in args.model_path else '8b'
         tag = f'W{q_config.w_bits}{"rtn" if q_config.w_rtn else "gptq"}_G{q_config.w_groupsize}{"Asy" if q_config.w_asym else "Sym"}'
         args.save_qmodel_path = os.path.join(
-            args.save_qmodel_path, f'infinity_{s_tag}_{tag}_{q_config.cali_end_scale}scale')
+            args.save_qmodel_path, f'infinity_{s_tag}_{tag}_{time.strftime("%Y%m%d_%H%M%S")}')
         if os.path.exists(args.save_qmodel_path) is False:
             os.makedirs(args.save_qmodel_path)
         save_path = os.path.join(args.save_qmodel_path, f'infinity_{s_tag}_{tag}_model.pth')
-        torch.save(infinity.state_dict(), save_path)
-        json_path = os.path.join(args.save_qmodel_path, 'args.json')
+        if args.save_as_dict:
+            torch.save({"infinity": infinity}, save_path)
+        else:
+            torch.save(infinity.state_dict(), save_path)
+        json_path = os.path.join(args.save_qmodel_path, 'args_log.json')
+        save_dict = vars(args).copy()
+        save_dict['q_config'] = vars(q_config)
         with open(json_path, 'w') as f:
-            json.dump(vars(args), f, indent=4)
-        shutil.copy(args.quant_config, args.save_qmodel_path)
+            json.dump(save_dict, f, indent=4)
+
+        print(f'Saved quantized model to {args.save_qmodel_path}')
 
     if q_config.a_bits < 16:
         infinity = quant_utils.model_add_accquant(infinity, q_config)
@@ -171,6 +173,8 @@ if __name__ == '__main__':
                 sampling_per_bits=args.sampling_per_bits,
                 enable_positive_prompt=args.enable_positive_prompt,
             )
+    args.save_file = os.path.join(
+        args.save_qmodel_path, 'women.jpg') if args.save_qmodel_path != '' else args.save_file
     os.makedirs(osp.dirname(osp.abspath(args.save_file)), exist_ok=True)
     cv2.imwrite(args.save_file, generated_image.cpu().numpy())
     print(f'Save to {osp.abspath(args.save_file)}')

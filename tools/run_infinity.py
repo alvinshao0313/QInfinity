@@ -295,6 +295,10 @@ def load_visual_tokenizer(args):
 def load_transformer(vae, args):
     device = torch.device('cuda' if torch.cuda.is_available() else 'cpu')
     model_path = args.model_path
+    if args.local_qmodel_path != '':
+        print(f'[Load local qmodel] from {args.local_qmodel_path}')
+        infinity = torch.load(args.local_qmodel_path, weights_only=False)['infinity'].to(device)
+        return infinity
     if args.checkpoint_type == 'torch':
         # copy large model to local; save slim to local; and copy slim to nas; load local slim model
         if osp.exists(args.cache_dir):
@@ -392,9 +396,7 @@ def add_common_arguments(parser):
     parser.add_argument('--checkpoint_type', type=str, default='torch')
     parser.add_argument('--seed', type=int, default=0)
     parser.add_argument('--bf16', type=int, default=1, choices=[0, 1])
-    parser.add_argument('--quant_config', type=str,
-                        default='/home/shaoyuantian/program/QInfinity/q_config/quant_config.json',
-                        help='Path to JSON quant config file')
+    parser.add_argument('--local_qmodel_path', type=str, default='')
 
 
 if __name__ == '__main__':

@@ -12,7 +12,8 @@ infer_eval_hpsv21() {
     # 切换环境到 img_reward
     conda activate var
     
-    mkdir -p ${out_dir}
+    mkdir -p ${out_dir}/images
+    
     torchrun --nproc_per_node=4 evaluation/hpsv2/eval_hpsv2_ddp.py \
     --cfg ${cfg} \
     --tau ${tau} \

@@ -87,7 +87,7 @@ IMAGE_ROOT_PATH=${out_dir}/images
 RESOLUTION=1024
 PIC_NUM=${PIC_NUM:-4}
 PROCESSES=${PROCESSES:-4}   # default GPU number
-PORT=${PORT:-29500}
+PORT=${PORT:-29501}
 
 # export MODELSCOPE_CACHE="/home/shaoyuantian/program/pretrained_models/modelscope_cache"
 # mkdir -p $MODELSCOPE_CACHE

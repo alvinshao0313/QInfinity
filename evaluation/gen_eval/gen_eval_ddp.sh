@@ -11,7 +11,7 @@ test_gen_eval() {
     # 确定环境是生成环境 var
     conda activate var
 
-    torchrun --nproc_per_node=4 --master-port 29501 evaluation/gen_eval/infer4eval_ddp.py \
+    torchrun --nproc_per_node=3 --master-port 29501 evaluation/gen_eval/infer4eval_ddp.py \
     --cfg ${cfg} \
     --tau ${tau} \
     --pn ${pn} \
@@ -48,6 +48,13 @@ test_gen_eval() {
     # accumulate results
     ${python_ext} evaluation/gen_eval/summary_scores.py ${out_dir}/results/det.jsonl > ${out_dir}/results/res.txt
     cat ${out_dir}/results/res.txt
+
+    
+    # --- low-level matrics ---
+    ${python_ext} evaluation/low_level/compute_metrics.py \
+        --is_gt \
+        --input_root_preds ${out_dir}/images \
+        --input_root_gts ${gen_eval_gts}/images 2>&1 | tee ${out_dir}/gen_eval_low-level_metrics.log
 }
 
 python_ext=python3
@@ -77,8 +84,8 @@ sub_fix=cfg${cfg}_tau${tau}_cfg_insertion_layer${cfg_insertion_layer}
 # GenEval
 rewrite_prompt=1
 out_dir=${out_dir_root}/gen_eval_${sub_fix}_rewrite_prompt${rewrite_prompt}_round2_real_rewrite_$(date +%Y%m%d_%H%M%S)
-
+gen_eval_gts=./data/infinity_2b_gen
 
 test_gen_eval
 
-rm -rf ${out_dir}/images
+# rm -rf ${out_dir}/images

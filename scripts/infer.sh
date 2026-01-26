@@ -21,7 +21,8 @@ checkpoint_type='torch'
 apply_spatial_patchify=0
 
 vae_path=/home/shaoyuantian/program/pretrained_models/infinity/Infinity/infinity_vae_d32reg.pth
-infinity_model_path=/home/shaoyuantian/program/QInfinity/int2_model/infinity_2b_W2gptq_G128Asy_8scale/infinity_2b_W2gptq_G128Asy_model.pth
+infinity_model_path=./act_max_gptq/infinity_2b_W4gptq_G128Asy_20260106_030650/infinity_2b_W4gptq_G128Asy_model.pth
+local_qmodel_path=/home/shaoyuantian/program/QInfinity/rtn_ft_all/infinity_2b_W4rtn_G128Asy_20260106_065140/infinity_2b_W4rtn_G128Asy_model.pth
 
 
 # --- infinity 8b ---
@@ -56,5 +57,6 @@ python3 tools/run_infinity.py \
 --text_channels ${text_channels} \
 --apply_spatial_patchify ${apply_spatial_patchify} \
 --prompt "${prompt}" \
+--local_qmodel_path ${local_qmodel_path} \
 --seed 1 \
 --save_file tmp.jpg

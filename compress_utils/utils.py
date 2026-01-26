@@ -48,7 +48,8 @@ class Quant_Config:
                  a_bits_down_proj: Optional[int] = None, w_bits_down_proj: Optional[int] = None,
                  w_static_groups: bool = False,
                  percdamp: float = 0.01, act_order: bool = False,
-                 cali_end_scale: int = 64, real_quant: bool = False,
+                 cali_scales: list[int] = [1, 2, 4, 6, 8, 12, 16, 20, 24, 32, 40, 48, 64],
+                 real_quant: bool = False,
                  cali_datasets: str = "playgroundai/MJHQ-30K",
                  cali_num_samples: int = 128,
                  category: str = "people",
@@ -71,7 +72,7 @@ class Quant_Config:
         self.w_static_groups = w_static_groups
         self.percdamp = percdamp
         self.act_order = act_order
-        self.cali_end_scale = cali_end_scale
+        self.cali_scales = cali_scales
         self.real_quant = real_quant
         self.cali_datasets = cali_datasets
         self.cali_num_samples = cali_num_samples
@@ -89,14 +90,15 @@ class Quant_Config:
         try:
             with open(os.path.expanduser(path), 'r') as fh:
                 cfg = json.load(fh)
+            print(f"Loaded quant config from {path}: {cfg}")
         except Exception as e:
             logging.error(f"Failed to read json config from {path}: {e}")
             cfg = {}
         # Mandatory keys
         required_keys = {'w_bits', 'a_bits', 'a_groupsize', 'w_groupsize', 'a_asym', 'w_asym',
-                      'a_clip_ratio', 'w_clip', 'a_residual', 'w_rtn', 'a_bits_down_proj',
-                      'w_bits_down_proj', 'w_static_groups', 'percdamp', 'act_order',
-                      'cali_end_scale', 'real_quant', 'cali_datasets', 'cali_num_samples', 'category'}
+                         'a_clip_ratio', 'w_clip', 'a_residual', 'w_rtn', 'a_bits_down_proj',
+                         'w_bits_down_proj', 'w_static_groups', 'percdamp', 'act_order',
+                         'cali_scales', 'real_quant', 'cali_datasets', 'cali_num_samples', 'category'}
 
         missing_keys = required_keys - cfg.keys()
         if missing_keys:
@@ -159,7 +161,12 @@ def self_attn_forward(self, x,
     if rope2d_freqs_grid is not None:
         q, k = apply_rotary_emb(q, k, scale_schedule, rope2d_freqs_grid, self.pad_to_multiplier,
                                 self.rope2d_normalized_by_hw, scale_ind)  # , freqs_cis=freqs_cis)
-    if self.caching:    # kv caching: only used during inference
+
+    if self.not_update_cache:  # for training with cached kv;  no kv caching
+        if self.cached_k is not None:
+            k = torch.cat((self.cached_k, k), dim=L_dim)
+            v = torch.cat((self.cached_v, v), dim=L_dim)
+    elif self.caching:    # kv caching: only used during inference
         if self.cached_k is None:
             self.cached_k = k
             self.cached_v = v
@@ -187,7 +194,7 @@ def self_attn_forward(self, x,
     return self.proj_drop(self.proj(oup))
 
 
-def cross_attn_forward(self, q, ca_kv):
+def cross_attn_forward(self, q, ca_kv):  # 修改了mat_kv的输入
     """
     :param q: shaped as (batch, seq_len, Q_dim)
     :param ca_kv: contains several vectors, each of which is shaped as (len_i, KV_dim). We have [len_1xKV_dim, len_2xKV_dim, len_3xKV_dim, ...] and lens == [len_1, len_2, len_3, ...]
@@ -204,7 +211,7 @@ def cross_attn_forward(self, q, ca_kv):
     # kv_compact = F.linear(kv_compact, weight=self.mat_kv.weight, bias=torch.cat(
     #     (self.zero_k_bias, self.v_bias))).view(N, 2, self.num_heads, self.head_dim)  # NC => N2Hc
     self.mat_kv.bias = nn.Parameter(torch.cat((self.zero_k_bias, self.v_bias)))
-    kv_compact = self.mat_kv(kv_compact).view(N, 2, self.num_heads, self.head_dim)  # NC => N2Hc
+    kv_compact = self.mat_kv(kv_compact, q.shape[1]).view(N, 2, self.num_heads, self.head_dim)  # NC => N2Hc
     self.mat_kv.bias = None
     # attn_bias = xformers.ops.fmha.BlockDiagonalMask.from_seqlens
 
@@ -238,7 +245,36 @@ def cross_attn_forward(self, q, ca_kv):
     return self.proj_drop(self.proj(oup))
 
 
-def instead_attn_forward_4gptq(model, **kwargs):
+def instead_cross_attn_forward_4ft(model, **kwargs):  # 因为ca中kv的输入与尺度无关，因此不需要修改
+    from infinity.models.basic import CrossAttention
+    for name, module in model.named_modules():
+        if isinstance(module, CrossAttention):
+            module.forward = MethodType(cross_attn_forward, module)
+    return model
+
+
+def instead_sa_forward_4ft(model, **kwargs):
+    from infinity.models.basic import SelfAttention
+    for name, module in model.named_modules():
+        if isinstance(module, SelfAttention):
+            module.forward = MethodType(self_attn_forward, module)  # 修改forward方法，以支持 not_update_cache
+            module.not_update_cache = False  # 添加 not_update_cache，默认False
+    return model
+
+
+def revert_sa_forward_4ft(model, **kwargs):
+    from infinity.models.basic import SelfAttention
+    for name, module in model.named_modules():
+        if isinstance(module, SelfAttention):
+            # 删除实例属性 forward，恢复使用类的 forward 方法
+            if "forward" in module.__dict__:
+                del module.forward
+            if hasattr(module, "not_update_cache"):
+                del module.not_update_cache
+    return model
+
+
+def instead_attn_forward_4gptq(model, **kwargs):  # 源码修改了，所以这里不需要
     from infinity.models.basic import SelfAttention, CrossAttention
     for name, module in model.named_modules():
         if isinstance(module, SelfAttention):
@@ -249,7 +285,7 @@ def instead_attn_forward_4gptq(model, **kwargs):
     return model
 
 
-def revert_attn_forward_4gptq(model, **kwargs):
+def revert_attn_forward_4gptq(model, **kwargs):  # 源码修改了，所以这里不需要
     from infinity.models.basic import SelfAttention, CrossAttention
     for name, module in model.named_modules():
         if isinstance(module, (SelfAttention, CrossAttention)):

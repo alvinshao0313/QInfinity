@@ -80,10 +80,10 @@ def main():
     infinity = infinity.to(device)
 
     # 16GB memo settings
-    cfg = 4
-    tau = 1.0
+    args.cfg = list(map(float, args.cfg.split(',')))
+    if len(args.cfg) == 1:
+        args.cfg = args.cfg[0]
     h_div_w = 1 / 1
-    seed = random.randint(0, 10000)
     enable_positive_prompt = 0
 
     h_div_w_template_ = h_div_w_templates[np.argmin(np.abs(h_div_w_templates - h_div_w))]
@@ -96,6 +96,12 @@ def main():
 
     if rank == 0:
         os.makedirs(args.out_dir, exist_ok=True)
+
+        # Save args to JSON in output directory
+        json_path = os.path.join(args.out_dir, 'args.json')
+        with open(json_path, 'w') as f:
+            json.dump(vars(args), f, indent=4)
+        print(f"Saved args to: {json_path}")
 
     # 确保目录创建完成再继续
     if world_size > 1:
@@ -134,11 +140,11 @@ def main():
                 text_tokenizer,
                 text_encoder,
                 prompt,
-                g_seed=seed,
+                g_seed=args.seed,
                 gt_leak=0,
                 gt_ls_Bl=None,
-                cfg_list=cfg,
-                tau_list=tau,
+                cfg_list=args.cfg,
+                tau_list=args.tau,
                 scale_schedule=scale_schedule,
                 cfg_insertion_layer=[args.cfg_insertion_layer],
                 vae_type=args.vae_type,
@@ -158,13 +164,13 @@ def main():
     # 清理显存
     del infinity, vae, text_encoder
     torch.cuda.empty_cache()
-    results = {}
+    results = {"category": args.category, }
 
     # ================= 评估: FID (仅 Rank 0) =================
     if rank == 0:
         print("Computing FID score...")
         ref_dir = os.path.join(args.gt_path, args.category)
-        gen_dir = args.out_dir
+        gen_dir = save_cat_dir
 
         try:
             # 这一步会自动下载 InceptionV3，如果之前删除了缓存，这里会重新下载
@@ -217,7 +223,7 @@ def main():
     if rank == 0:
         # 保存结果到 JSON 文件
         results_path = os.path.join(args.out_dir, "evaluation_results.json")
-        with open(results_path, 'w') as f:
+        with open(results_path, 'a') as f:
             json.dump(results, f, indent=4)
         print(f"Saved evaluation results to {results_path}")
 
@@ -228,3 +234,7 @@ def main():
 
 if __name__ == "__main__":
     main()
+    # 清理所有内存
+    gc.collect()
+    if torch.cuda.is_available():
+        torch.cuda.empty_cache()

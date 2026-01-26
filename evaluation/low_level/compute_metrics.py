@@ -138,7 +138,11 @@ if __name__ == "__main__":
             psnr.update(batch[0], batch[1])
             lpips.update(batch[0], batch[1])
             ssim.update(batch[0], batch[1])
-    fid_score = fid.compute_fid(args.input_root0, args.input_root1)
+    try:
+        fid_score = fid.compute_fid(args.input_root_preds, args.input_root_gts)
+    except Exception as e:
+        print(f"Error computing FID: {e}")
+        fid_score = float('nan')
 
     print("\nPSNR:", psnr.compute().item())
     print("SSIM:", ssim.compute().item())

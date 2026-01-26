@@ -2,8 +2,10 @@ import math
 import time
 import tqdm
 import torch
+import torch.nn as nn
 import torch.nn.functional as F
 import os
+from typing import Union
 from compress_utils import utils, quant_utils
 import logging
 from tools import run_infinity
@@ -11,34 +13,51 @@ from tools import run_infinity
 torch.backends.cuda.matmul.allow_tf32 = False
 torch.backends.cudnn.allow_tf32 = False
 
+GPTQ_MODE = ['default', 'token_avg', 'act_max', 'attn_weight']
+
 
 class GPTQ:
-    def __init__(self, layer, end_scale: int = 64):
+    def __init__(self, layer, h_scale: Union[int, list[int]], name: str = '',
+                 h_w: dict = None, mode='default'):
+        assert mode in GPTQ_MODE, f'GPTQ mode {mode} not in {GPTQ_MODE}'
         self.layer = layer
+        self.name = name
         self.dev = self.layer.weight.device
         W = layer.weight.data.clone()
         self.rows = W.shape[0]
         self.columns = W.shape[1]
         self.H = torch.zeros((self.columns, self.columns), device=self.dev)  # 'cpu'
         self.nsamples = 0
-        self.end_scale = end_scale
+        self.h_scale = h_scale
+        self.h_w = h_w
+        self.mode = mode
+        if name.endswith('ca.mat_kv'):
+            self.mode = 'default'
+        if mode in ['act_max', 'attn_weight']:
+            assert h_w is not None, f'GPTQ mode {mode} requires h_w'
 
     def add_batch(self, inp, out):
         if len(inp.shape) == 2:
             inp = inp.unsqueeze(0)
         tmp = inp.shape[0]
         if len(inp.shape) == 3:
-            if inp.shape[1] > self.end_scale**2:
+            token_num = inp.shape[1]
+            if int(math.sqrt(token_num)) not in self.h_scale:
                 return
             inp = inp.reshape((-1, inp.shape[-1]))
 
         inp = inp.t()
-        # self.H = self.H.to(self.dev)
-        self.H *= self.nsamples / (self.nsamples + tmp)
-        self.nsamples += tmp
-        inp = math.sqrt(2 / self.nsamples) * inp.float()
+        if self.mode in ['default', 'token_avg']:
+            tmp = tmp * token_num if self.mode == 'token_avg' else tmp
+            self.H *= self.nsamples / (self.nsamples + tmp)
+            self.nsamples += tmp
+            inp = math.sqrt(2 / self.nsamples) * inp.float()
+        elif self.mode in ['act_max', 'attn_weight']:
+            tmp = tmp * token_num  # 结合 token 数量
+            # print('结合 token avg')
+            w = self.h_w.get((1, int(math.sqrt(token_num)), int(math.sqrt(token_num))), 1.0)
+            inp = math.sqrt(2 * w / tmp) * inp.float()
         self.H += inp.matmul(inp.t())
-        # self.H = self.H.to('cpu')
 
     def fasterquant(
         self, blocksize=128, percdamp=.01, groupsize=-1, actorder=False, static_groups=False
@@ -50,7 +69,6 @@ class GPTQ:
             self.quantizer.find_params(W)
 
         H = self.H
-        # del self.H
         dead = torch.diag(H) == 0
         H[dead, dead] = 1
         W[:, dead] = 0
@@ -112,7 +130,7 @@ class GPTQ:
                             idx = perm[idx]
                         self.quantizer = groups[idx // groupsize]
 
-                q = self.quantizer.quantize(w.unsqueeze(1)).flatten()
+                q = self.quantizer.quant_then_fuse(w.unsqueeze(1)).flatten()
                 Q1[:, i] = q
                 Losses1[:, i] = (w - q) ** 2 / d ** 2
 
@@ -134,8 +152,7 @@ class GPTQ:
         if torch.any(torch.isnan(self.layer.weight.data)):
             logging.warning('NaN in weights')
             import pprint
-            pprint.pprint(self.quantizer.bits, self.quantizer.scale,
-                          self.quantizer.zero_point if not self.quantizer.sym else None)
+            pprint.pprint(self.quantizer.bits, self.quantizer.scale)
             raise ValueError('NaN in weights')
 
     def free(self):
@@ -188,8 +205,11 @@ def inf_gptq_fwrd(infinity, vae, text_tokenizer,
                    'lvl_embed', 'head', 'word_embed']
 
     linears = quant_utils.find_qlayers(infinity, layers=[torch.nn.Linear])
+
     handles = []
     gptqs = {}
+    gptq_weights = torch.load(q_config.gptq_weights_path)[
+        'scale_weights'] if q_config.gptq_mode in ['act_max', 'attn_weight'] else None
     for name in tqdm.tqdm(linears.keys(), desc="(GPTQ Quant.) Registering Hooks"):
         if any(s in name for s in sequential) and not any(s in name for s in skip_layers):
             # print(f'{name}', end='  ', flush=True)
@@ -197,7 +217,16 @@ def inf_gptq_fwrd(infinity, vae, text_tokenizer,
             layer_weight_sym = not (q_config.w_asym)
             if q_config.w_bits_down_proj is not None and 'ffn.fc2' in name:
                 layer_weight_bits = q_config.w_bits_down_proj
-            gptqs[name] = GPTQ(linears[name], end_scale=q_config.cali_end_scale)
+            gptq_mode = 'default' if name.endswith('ca.mat_kv') else q_config.gptq_mode
+            if q_config.gptq_mode == 'act_max':
+                h_w = gptq_weights.get(name, None)
+            elif q_config.gptq_mode == 'attn_weight':
+                # print(f'Using attn_weight for layer: {name}')
+                # print(f"{'.'.join(name.split('.')[:-2])}.sa")
+                h_w = gptq_weights.get(f"{'.'.join(name.split('.')[:-2])}.sa", None)
+            gptqs[name] = GPTQ(linears[name], h_scale=q_config.cali_scales, name=name,
+                               h_w=h_w if gptq_weights is not None else None,
+                               mode=gptq_mode)
             gptqs[name].quantizer = quant_utils.WeightQuantizer()
             gptqs[name].quantizer.configure(
                 layer_weight_bits, perchannel=True, sym=layer_weight_sym, mse=q_config.w_clip
@@ -251,7 +280,7 @@ def rtn_fwrd(model, dev, args):
     torch.cuda.empty_cache()
 
     quantizers = {}
-    static_groups = args.w_static_groups
+    # static_groups = args.w_static_groups 对于 RtN 不适用
     groupsize = args.w_groupsize
 
     for i in tqdm.tqdm(range(len(block_chunks)), desc="(RtN Quant.) Block Chunks"):
@@ -276,31 +305,18 @@ def rtn_fwrd(model, dev, args):
             W = subset[name].weight.data
 
             if groupsize != -1:
-                if static_groups:
-                    assert W.shape[1] % groupsize == 0, "Weight matrix columns must be divisible by groupsize for static groups"
-                    groups = []
-                    for j in range(0, W.shape[1], groupsize):
-                        group_quantizer = quant_utils.WeightQuantizer()
-                        group_quantizer.configure(
-                            layer_weight_bits, perchannel=True,
-                            sym=not (args.w_asym), mse=args.w_clip
-                        )
-                        group_quantizer.find_params(W[:, j:j + groupsize])
-                        groups.append(group_quantizer)
-                else:
-                    groups = None
-
-                for j in range(0, W.shape[1], groupsize):
-                    if not static_groups:
-                        quantizer.find_params(W[:, j:j + groupsize])
-                        quantized_w = quantizer.quantize(W[:, j:j + groupsize])
-                    else:
-                        quantized_w = groups[j // groupsize].quantize(W[:, j:j + groupsize])
-                    W[:, j:j + groupsize] = quantized_w
-
+                w_shape = W.shape
+                W = W.reshape(-1, groupsize)
+                quantizer.find_params(W)
+                quantized_w = quantizer.quant_then_fuse(W)
+                W = quantized_w.reshape(w_shape)
+                # for j in range(0, W.shape[1], groupsize):
+                #     quantizer.find_params(W[:, j:j + groupsize])
+                #     quantized_w = quantizer.quant_then_fuse(W[:, j:j + groupsize])
+                #     W[:, j:j + groupsize] = quantized_w
             else:
                 quantizer.find_params(W)
-                W = quantizer.quantize(W)
+                W = quantizer.quant_then_fuse(W)
 
             subset[name].weight.data = W.to(next(iter(block_chunk.parameters())).dtype)
             quantizers['model.layers.%d.%s' % (i, name)] = quantizer
